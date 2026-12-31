@@ -1,0 +1,40 @@
+name: Claude Guest Pass Hunter Pro
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Scan only, no alerts"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore dedupe state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: hunter-state-${{ github.run_id }}
+          restore-keys: hunter-state-
+      - name: Scan once
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python3 hunter.py --once --dry-run
+          else
+            python3 hunter.py --once
+          fi
