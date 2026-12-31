@@ -12,10 +12,7 @@ stdlib-only tool:
   - verification via the referral API endpoint with page-marker fallback
   - local loop mode (default 60s) or one-shot mode for GitHub Actions
 
-No login, no session cookies, no Threads/X scraping. Threads remains the
-most productive source in practice, but it needs an account session, so it
-stays with agents that have a proper connector. This tool covers every
-public source, fast.
+No session cookies. Optional X and Threads searches use official APIs only.
 
 Env:
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID   Telegram alerts
@@ -31,6 +28,8 @@ Usage:
 import argparse
 import concurrent.futures
 import json
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import os
 import re
 import sys
@@ -40,7 +39,14 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-CODE_RE = re.compile(r"claude\.ai/referral/([A-Za-z0-9_-]{8,24})")
+CODE_RE = re.compile(r'''(?<![\w@./:=+-])(?:https://)?(?i:claude\.ai)/referral/([A-Za-z0-9_-]{8,24})/?(?=$|[\s<>"'?#),;\]])''')
+OPTIONAL = {
+    'x': ('X_BEARER_TOKEN', 'https://api.x.com/2/tweets/search/recent?' + urllib.parse.urlencode({
+        'query': '("claude guest pass" OR url:"claude.ai/referral") -is:retweet',
+        'tweet.fields': 'created_at,entities', 'max_results': 20})),
+    'threads': ('THREADS_ACCESS_TOKEN', 'https://graph.threads.com/v1.0/keyword_search?' + urllib.parse.urlencode({
+        'q': 'claude guest pass', 'search_type': 'RECENT', 'fields': 'id,text,timestamp'})),
+}
 UA = "Mozilla/5.0 (compatible; claude-guest-pass-hunter-pro/1.0)"
 DEAD_MARKERS = ("no longer valid", "tidak lagi valid", "link is invalid")
 LIVE_MARKERS = ("7 days", "7-day", "free week", "seminggu", "guest pass")
@@ -54,6 +60,12 @@ def log(msg):
 def sources():
     q = urllib.parse.quote("claude.ai/referral")
     src = [
+        ('github', 'https://api.github.com/search/issues?q=%22claude.ai%2Freferral%22&sort=created&order=desc&per_page=20'),
+        ('lobsters', 'https://lobste.rs/newest.rss'),
+        ('nodeloc', 'https://www.nodeloc.com/latest.rss'),
+        ('linuxdo', 'https://linux.do/latest.rss'),
+        ('mastodon', 'https://mastodon.social/api/v2/search?q=claude%20referral&resolve=false&limit=20&type=statuses'),
+        ('lemmy', 'https://lemmy.world/api/v3/search?q=claude%20referral&type_=Posts&sort=New&limit=20'),
         ("directory", "https://claudecoworkcourse.com/claude-guest-passes"),
         ("reddit-rss", f"https://www.reddit.com/search.rss?q={q}&sort=new"),
         ("grep-app", f"https://grep.app/api/search?q={q}"),
@@ -67,13 +79,35 @@ def sources():
     for url in [u.strip() for u in os.environ.get("EXTRA_FEEDS", "").split(",")
                 if u.strip()]:
         src.append((f"feed:{urllib.parse.urlparse(url).netloc}", url))
+    src.extend((name, url) for name, (key, url) in OPTIONAL.items() if os.getenv(key, '').strip())
     return src
 
 
-def fetch(url, timeout=20):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def source_request(url):
+    if not url.startswith('https://'):
+        raise ValueError('HTTPS required')
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+    for key, endpoint in OPTIONAL.values():
+        if url == endpoint:
+            req.add_unredirected_header('Authorization', 'Bearer ' + os.environ[key].strip())
+    return req
+
+
+def fetch(url, timeout=20):
+    req = source_request(url)
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
+        limit = 2_000_000
+        if resp.status != 200 or int(resp.headers.get('Content-Length', 0)) > limit:
+            raise ValueError('unexpected response')
+        body = resp.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError('response too large')
+        return body.decode('utf-8')
 
 
 def extract(text):
@@ -87,6 +121,54 @@ def extract(text):
     return codes
 
 
+def parse_source(name, body):
+    """Adapted from Festouille/claude-referral-hunter (see LICENSE-Festouille)."""
+    if name in ('lobsters', 'nodeloc', 'linuxdo'):
+        if '<!DOCTYPE' in body.upper():
+            raise ValueError('unexpected doctype')
+        channel = ET.fromstring(body).find('channel')
+        if channel is None:
+            raise ValueError('missing RSS channel')
+        rows = [dict(title=x.findtext('title'), body=x.findtext('description'),
+                     created_at=x.findtext('pubDate')) for x in channel.findall('item')]
+    elif name in ('github', 'lemmy', 'mastodon', 'x', 'threads', 'hacker-news'):
+        data = json.loads(body)
+        key = {'github': 'items', 'lemmy': 'posts', 'mastodon': 'statuses',
+               'hacker-news': 'hits'}.get(name, 'data')
+        if name == 'x' and data.get('meta', {}).get('result_count') == 0:
+            return []
+        rows = data[key]
+    else:
+        return extract(body)
+    if not isinstance(rows, list) or len(rows) > 200:
+        raise ValueError('unexpected result size')
+    now = time.time()
+    found = {}
+    for item in rows:
+        row = item['post'] if name == 'lemmy' else item
+        stamp = row.get('created_at') or row.get('timestamp') or row.get('published')
+        if not isinstance(stamp, str):
+            continue
+        try:
+            dt = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        except ValueError:
+            dt = parsedate_to_datetime(stamp)
+        if not dt.tzinfo or not 0 <= now - dt.timestamp() <= 1200:
+            continue
+        parts = [row.get(k) or '' for k in ('title', 'name', 'text', 'body', 'url',
+                                           'content', 'story_text', 'comment_text')]
+        if name == 'mastodon':
+            parts.append((row.get('card') or {}).get('url') or '')
+        if name == 'x':
+            parts.extend(u.get('expanded_url') or '' for u in row.get('entities', {}).get('urls', []))
+        text = '\n'.join(parts)
+        if re.search(r'\b(?:already claimed|expired|all taken|sudah habis|sudah dipakai)\b', text, re.I):
+            continue
+        for code in extract(text):
+            found[code] = None
+    return list(found)
+
+
 def scan():
     """Fetch all sources in parallel. Return {code: source}."""
     found = {}
@@ -94,14 +176,16 @@ def scan():
     def one(item):
         name, url = item
         try:
-            return name, extract(fetch(url)), None
+            return name, parse_source(name, fetch(url)), None
         except Exception as e:  # blocked/dead source: log, keep going
-            return name, [], str(e)
+            return name, [], getattr(e, 'code', type(e).__name__)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         for name, codes, err in pool.map(one, sources()):
             if err:
                 log(f"source {name} blocked/failed: {err}")
+            else:
+                log(f"source {name}: {len(set(codes))} candidates")
             for code in codes:
                 found.setdefault(code, name)
     return found
@@ -148,18 +232,18 @@ def alert(text):
                 {"chat_id": chat_id, "text": text})
             sent = json.loads(body).get("ok", False)
             if not sent:
-                log(f"telegram alert rejected: {body[:200]}")
+                log('telegram alert rejected')
         except Exception as e:
-            log(f"telegram alert failed: {e}")
+            log(f"telegram alert failed: {type(e).__name__}")
     webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if webhook:
         try:
             post_json(webhook, {"content": text})
             sent = True
         except Exception as e:
-            log(f"discord alert failed: {e}")
+            log(f"discord alert failed: {type(e).__name__}")
     if not sent:
-        log("ALERT (no notifier configured): " + text.replace("\n", " | "))
+        log('No notifier acknowledged the alert')
     return sent
 
 
@@ -198,7 +282,7 @@ def run_once(state, dry_run=False):
         url = f"https://claude.ai/referral/{code}"
         state.record(code, source)  # record first: never alert twice
         if dry_run:
-            log(f"[dry-run] new {code} from {source}: {url}")
+            log(f"[dry-run] new candidate from {source}")
             continue
         if alert_first:
             alert(f"Claude Guest Pass (belum terverifikasi), klaim sekarang: "
@@ -207,7 +291,7 @@ def run_once(state, dry_run=False):
                   f"ke-7. Sumber: {source}.")
         status = verify(code)
         state.set_status(code, status)
-        log(f"new {code} from {source}: {status} {url}")
+        log(f"new candidate from {source}: {status}")
         if not alert_first and status == "valid":
             alert(f"Claude Guest Pass VALID, klaim sekarang: {url}\n"
                   f"Siapa cepat dia dapat. Sumber: {source}.")

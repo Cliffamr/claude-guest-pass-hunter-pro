@@ -22,12 +22,20 @@ ulang sebagai satu tool Python stdlib-only. Bukan copy kode mereka.
   `--once` buat GitHub Actions tiap 5 menit (workflow sudah termasuk,
   state disimpan lewat actions/cache).
 
-## Yang sengaja tidak ada
+## Integrasi Festouille
 
-Threads dan X dengan sesi login. Threads Recent `claude.ai/referral`
-tiap 1 menit memang jalur paling produktif, tapi butuh sesi akun, jadi
-tetap dipegang agent yang punya konektor resmi, bukan script yang
-menyimpan cookie. Repo ini menutup semua sumber publiknya.
+Adaptasi [Festouille/claude-referral-hunter](https://github.com/Festouille/claude-referral-hunter/tree/811d2f4abd14d26de78aa06ccf95463ffcf8ad85) (MIT, lihat `LICENSE-Festouille`).
+GitHub Issues, Lobsters, NodeLoc, Linux.do, Mastodon, Lemmy, Hacker News,
+X dan Threads hanya menerima posting bertanggal maksimal 20 menit.
+Sumber lain masih menggunakan waktu pertama ditemukan. Kode yang disamarkan
+atau terpotong tidak ditebak. Log scan menampilkan jumlah, bukan kode.
+
+X dan Threads nonaktif tanpa token API resmi. Untuk mengaktifkan masing-masing,
+isi sendiri `X_BEARER_TOKEN` atau `THREADS_ACCESS_TOKEN` di Actions secrets.
+X Recent Search perlu akses aplikasi dan bisa berbayar. Threads perlu
+`threads_basic` dan persetujuan `threads_keyword_search` untuk posting publik.
+Tidak menggunakan cookie browser, histori temuan upstream, atau klaim otomatis.
+Gunakan `dry_run=true` saat uji. Jadwal otomatis bukan dry-run.
 
 ## Cara jalan
 
